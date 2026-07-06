@@ -189,7 +189,12 @@ func (p *PaperAdapter) QueryAccount() (*market.AccountInfo, error) {
 	defer p.mu.RUnlock()
 	totalEquity := p.cash
 	for _, pos := range p.positions {
-		totalEquity += pos.Quantity * pos.CurrentPrice
+		// Use latest market price for CurrentPrice
+		currentPrice := pos.CurrentPrice
+		if price, ok := p.latestPrices[pos.Symbol]; ok {
+			currentPrice = price
+		}
+		totalEquity += pos.Quantity * currentPrice
 	}
 	return &market.AccountInfo{
 		TotalEquity: totalEquity,

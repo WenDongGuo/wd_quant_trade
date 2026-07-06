@@ -3,6 +3,7 @@ package strategies
 
 import (
 	"fmt"
+
 	"github.com/WenDongGuo/wd_quant_trade/pkg/market"
 )
 
@@ -13,8 +14,8 @@ type MACross struct {
 	symbol   string
 	exchange string
 
-	fastPeriod  int
-	slowPeriod  int
+	fastPeriod int
+	slowPeriod int
 
 	fastValues []float64
 	slowValues []float64
@@ -24,7 +25,9 @@ type MACross struct {
 	prevSlowMA float64
 	barCount   int
 
-	position float64 // current quantity held
+	position float64      // current quantity held
+	signals  []market.Signal // signals generated since last reset
+	bar      *market.BarData
 }
 
 func NewMACross(id, symbol, exchange string, fastPeriod, slowPeriod int) *MACross {
@@ -43,18 +46,20 @@ func (m *MACross) Name() string { return fmt.Sprintf("MA_%d_%d", m.fastPeriod, m
 func (m *MACross) OnInit() error {
 	m.fastValues = make([]float64, 0, m.fastPeriod)
 	m.slowValues = make([]float64, 0, m.slowPeriod)
+	m.signals = nil
 	return nil
 }
 
 func (m *MACross) OnBar(bar *market.BarData) {
 	m.barCount++
+	m.bar = bar
 
-	// Accumulate values
+	// Accumulate close prices
 	closePrice := bar.Close
 	m.fastValues = append(m.fastValues, closePrice)
 	m.slowValues = append(m.slowValues, closePrice)
 
-	// Keep only needed values
+	// Sliding window
 	if len(m.fastValues) > m.fastPeriod {
 		m.fastValues = m.fastValues[1:]
 	}
@@ -62,24 +67,72 @@ func (m *MACross) OnBar(bar *market.BarData) {
 		m.slowValues = m.slowValues[1:]
 	}
 
-	// Need enough data to calculate both MAs
+	// Need enough data for both MAs
 	if len(m.fastValues) < m.fastPeriod || len(m.slowValues) < m.slowPeriod {
 		return
 	}
 
-	// Calculate MAs
+	// Shift previous values
 	m.prevFastMA = m.fastMA
 	m.prevSlowMA = m.slowMA
+
+	// Calculate current MAs
 	m.fastMA = average(m.fastValues)
 	m.slowMA = average(m.slowValues)
+
+	// Detect crossovers and generate signals
+	if m.barCount > m.slowPeriod+1 {
+		quantity := 1000.0 // fixed quantity per trade
+
+		// Golden cross: fast crosses above slow → BUY
+		if m.prevFastMA <= m.prevSlowMA && m.fastMA > m.slowMA {
+			// If holding short, close first (not used for long-only)
+			if m.position < 0 {
+				m.signals = append(m.signals, market.Signal{
+					StrategyID: m.id,
+					Symbol:     bar.Symbol,
+					Exchange:   bar.Exchange,
+					Direction:  market.Buy,
+					Price:      bar.Close,
+					Quantity:   -m.position,
+					Timestamp:  bar.Timestamp,
+				})
+			}
+			// Enter long
+			if m.position <= 0 {
+				m.signals = append(m.signals, market.Signal{
+					StrategyID: m.id,
+					Symbol:     bar.Symbol,
+					Exchange:   bar.Exchange,
+					Direction:  market.Buy,
+					Price:      bar.Close,
+					Quantity:   quantity,
+					Timestamp:  bar.Timestamp,
+				})
+			}
+		}
+
+		// Death cross: fast crosses below slow → SELL
+		if m.prevFastMA >= m.prevSlowMA && m.fastMA < m.slowMA {
+			// Close long position
+			if m.position > 0 {
+				m.signals = append(m.signals, market.Signal{
+					StrategyID: m.id,
+					Symbol:     bar.Symbol,
+					Exchange:   bar.Exchange,
+					Direction:  market.Sell,
+					Price:      bar.Close,
+					Quantity:   m.position,
+					Timestamp:  bar.Timestamp,
+				})
+			}
+		}
+	}
 }
 
-func (m *MACross) OnTick(tick *market.TickData) {
-	// Tick-level logic: not used in Phase 1
-}
+func (m *MACross) OnTick(tick *market.TickData) {}
 
 func (m *MACross) OnOrder(order *market.Order) {
-	// Track fill status to update position
 	if order.Status == market.OrderFilled {
 		if order.Side == market.Buy {
 			m.position += order.Filled
@@ -91,20 +144,11 @@ func (m *MACross) OnOrder(order *market.Order) {
 
 func (m *MACross) OnExit() {}
 
-// ShouldBuy returns true if fast MA crosses above slow MA (golden cross).
-func (m *MACross) ShouldBuy() bool {
-	if m.barCount < m.slowPeriod+1 {
-		return false
-	}
-	return m.prevFastMA <= m.prevSlowMA && m.fastMA > m.slowMA
-}
-
-// ShouldSell returns true if fast MA crosses below slow MA (death cross).
-func (m *MACross) ShouldSell() bool {
-	if m.barCount < m.slowPeriod+1 {
-		return false
-	}
-	return m.prevFastMA >= m.prevSlowMA && m.fastMA < m.slowMA
+// PopSignals returns all accumulated signals since last call and clears the buffer.
+func (m *MACross) PopSignals() []market.Signal {
+	signals := m.signals
+	m.signals = nil
+	return signals
 }
 
 func average(values []float64) float64 {
